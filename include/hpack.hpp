@@ -60,7 +60,7 @@ namespace hpack {
 
 
         // See sanity check table below (payload_mask = continuation_flag - 1)
-        constexpr static std::uint8_t continuation_flag = 0x80;  // 10000000 or (1 << 7 / 128)
+        constexpr static std::uint8_t continuation_flag = 0x80;  // 10000000 or (1 << 7 / 128). Sending CONTINUATION flag to client/server
         constexpr static std::uint8_t payload_mask      = 0x7F;  // 01111111 or 127
 
 

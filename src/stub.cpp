@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
-#include <hpack.hpp>
+#include <hpack_o.hpp>
 
 using data = std::vector<std::uint8_t>;
 
@@ -112,6 +112,10 @@ int main() {
 
     ok_huff({}, "");
     ok_huff({0x1f}, "a");                              // 00011 + 111 padding
+    ok_huff({0xff, 0xaf}, "#");                                  // 12 bits
+    ok_huff({0xff, 0xc7}, std::string(1, '\0'));                 // 13 bits
+    ok_huff({0xff, 0xfd}, "{");                                  // 15 bits
+    ok_huff({0xff, 0xff, 0xff, 0xf3}, "\n");                     // 30 bits
 
     fails_huff({0x18}, error::bad_huffman);            // zero padding
     fails_huff({0xff}, error::bad_huffman);            // 8 bits of padding
