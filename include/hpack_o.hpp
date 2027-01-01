@@ -34,10 +34,15 @@ namespace hpack {
     
     enum class error { ok, truncated, integer_overflow, bad_index,
         bad_huffman, bad_size_update, bad_state,
-        too_large, invalid_argument };
+        too_large, invalid_argument, invalid_header };
         
     struct entry { std::string name, value; };
-    struct header { std::string name, value; bool never_index = false; };
+    enum class indexing_policy : std::uint8_t {
+        incremental, // 0x40, 6-bit prefix, insert into table
+        none,        // 0x00, 4-bit prefix, don't insert
+        never,       // 0x10, 4-bit prefix, don't insert
+    };
+    struct header { std::string name, value; bool never_index = false; indexing_policy index = indexing_policy::incremental; };
 
     // For why this is chosen as the shortest bits,
     // see https://www.rfc-editor.org/info/rfc7541/#appendix-B on len column.
@@ -165,6 +170,13 @@ namespace hpack {
 
     using bytes = std::span<const std::uint8_t>;
 
+    /*
+        =================================================================
+        ||                                                             ||
+        ||                      hpack_context                          ||
+        ||                                                             ||
+        =================================================================
+    */
     class hpack_context {
         std::deque<entry> dtable;
         std::size_t dtable_size = 0;
@@ -176,13 +188,13 @@ namespace hpack {
             bool value_matched; // false = only the name matched
         };
 
-        const entry* at(std::size_t index) const {
+        inline const entry* at(std::size_t index) const {
             if(index == 0) return nullptr;
             if(index <= static_table_length) return &hpack_static_table[index - 1];
             index -= 62;
             return index < dtable.size() ? &dtable[index] : nullptr;
         }
-        void insert(entry e) {
+        inline void insert(entry e) {
             const size_t entry_len = e.name.size() + e.value.size() + entry_overhead;
             /*
                 RFC 7541 Section 4.4 says:
@@ -207,22 +219,23 @@ namespace hpack {
                 Server → Client (response), advertised_by(Client), SETTINGS::SETTINGS_HEADER_TABLE_SIZE(4096)
                 decoder.set_hard_limit(4096);
         */
-        error update_capacity(std::size_t new_size) {
+        inline error update_capacity(std::size_t new_size) {
             if (new_size > hard_max_capacity) return error::bad_size_update;
             max_capacity = new_size;
             evict_to(max_capacity);
             return error::ok;
         }
 
-        auto max_cap() const noexcept {
+        inline auto max_cap() const noexcept {
             return max_capacity;
         }
 
-        error set_hard_limit(std::size_t new_size) {
+        inline error set_hard_limit(std::size_t new_size) {
             hard_max_capacity = new_size;
             return error::ok;
         }
-        match find(std::string_view name, std::string_view value) const {
+        // For encoder
+        inline match find(std::string_view name, std::string_view value) const {
             match result{0, false};
         
             // returns true once a full match is found
@@ -245,6 +258,14 @@ namespace hpack {
         
             return result;
         }
+
+        // For decoder
+        inline const entry* lookup(std::size_t index) const {
+            if(index == 0) return nullptr;
+            if(index <= 61) return &hpack_static_table[index - 1];
+            index -= 62;
+            return index < dtable.size() ? &dtable[index] : nullptr;
+        }
     private:
         void evict_to(std::size_t limit) {
             while(!dtable.empty() && dtable_size > limit) {
@@ -255,16 +276,28 @@ namespace hpack {
         }
     };
 
-    class encoder {
-        std::optional<std::size_t> pending_min_;
-        hpack_context ctx;
-    public:
-        error encode_int(
+    namespace primitives {
+        /*
+            =================================================================
+            ||                                                             ||
+            ||                      PRIMITIVES                             ||
+            ||                                                             ||
+            =================================================================
+        
+        */
+
+        /*
+            ========
+            ENCODER
+            ========
+        */
+
+        static inline error encode_int(
             std::vector<std::uint8_t> &out,
             std::uint64_t value,
             std::uint8_t prefix_bits,
             std::uint8_t flags = 0
-        ) const noexcept {
+        ) noexcept {
             if(prefix_bits == 0 || prefix_bits > 8)
                 return error::invalid_argument;
             const uint32_t highest_prefix_num = static_cast<uint32_t>((1 << prefix_bits) - 1);
@@ -290,7 +323,7 @@ namespace hpack {
             out.push_back(static_cast<std::uint8_t>(value));
             return error::ok;
         }
-        error encode_string(std::vector<std::uint8_t> &out, std::string_view str, bool use_huffman=false) const noexcept {
+        static inline error encode_string(std::vector<std::uint8_t> &out, std::string_view str, bool use_huffman=false) noexcept {
             // TODO: Implement Huffman
             if(use_huffman)
                 return error::invalid_argument;
@@ -300,41 +333,13 @@ namespace hpack {
             out.insert(out.end(), str.begin(), str.end());
             return get_result;
         }
-
-        // REQUIRE ANNOUNCE: YES
-        error update_cap(std::size_t peer_limit) {
-            if (auto e = ctx.set_hard_limit(peer_limit); e != error::ok)
-                return e;
-
-            const auto n = std::min(peer_limit, decltype(peer_limit){4096});
-            if (n == ctx.max_cap()) return error::ok;
-
-            pending_min_ = std::min(n, pending_min_.value_or(n));
-            return ctx.update_capacity(n); // evicts
-        }
-
-        // call at the top of encode() to announce your choosen capacity to peer
-        // set_limit(N) if you need to change the max_capacity
-        void write_size_update(std::vector<std::uint8_t>& out)
-        {
-            if (!pending_min_) return;
-            if (*pending_min_ < ctx.max_cap())
-                encode_int(out, *pending_min_, 5, field_size_update);
-            encode_int(out, ctx.max_cap(), 5, field_size_update);
-            pending_min_.reset();
-        }
-    };
-
-    struct decoder {
-        std::deque<entry> dtable;
-        std::size_t dtable_size = 0;
-        std::size_t hard_max_capacity = 4096;
-        std::size_t max_capacity = 256;
-        bool bad = false;
-
-
-        // Primitives
-        static Expected<uint32_t, error> decode_int(bytes& in, unsigned prefix_bits) {
+        
+        /*
+            ========
+            DECODER
+            ========
+        */
+        inline static Expected<uint32_t, error> decode_int(bytes& in, unsigned prefix_bits) {
             if(in.empty()) return Unexpected{error::truncated};
             if (prefix_bits == 0 || prefix_bits > 8)
                 return Unexpected{error::invalid_argument};
@@ -369,35 +374,7 @@ namespace hpack {
             return Unexpected{error::truncated};
         }
 
-        static Expected<std::string, error> decode_string(bytes& in, std::size_t max_len) {
-            if(in.empty()) return Unexpected{error::truncated};
-            bool is_huffman = (in[0] & string_huffman) != 0;
-            // + 7 -> Rounding them up so when max_len is not multiple by 8
-            // Or just use ceil?
-            const size_t max_encoded_size = is_huffman ? (max_len * largest_bits + 7) / 8 : max_len;
-
-            auto result_integer_decode = decode_int(in, 7);
-
-            if(!result_integer_decode)
-                return Unexpected{result_integer_decode.error()};
-            uint32_t len = *result_integer_decode;
-
-            if(len > max_encoded_size)
-                return Unexpected{error::too_large};
-            if(len > in.size())
-                return Unexpected{error::truncated};
-            
-            bytes data = in.first(len);
-            in = in.subspan(len);
-
-            if(is_huffman) {
-                return huffman_decode(data, max_encoded_size);
-            }
-
-            return std::string(data.begin(), data.end());
-        }
-
-        static Expected<std::string, error> huffman_decode(bytes in, std::size_t max_len) {
+        inline static Expected<std::string, error> huffman_decode(bytes in, std::size_t max_len) {
             // Highest possible output length.
             std::string out(std::min(in.size() * 8 / shortest_bits, max_len), '\0');
             char *begin_dst = out.data();
@@ -565,50 +542,150 @@ namespace hpack {
             return out;
         }
 
-        // Table
-        const entry* lookup(std::size_t index) const {
-            if(index == 0) return nullptr;
-            if(index <= 61) return &hpack_static_table[index - 1];
-            index -= 62;
-            return index < dtable.size() ? &dtable[index] : nullptr;
-        }
-        void evict_to(std::size_t limit) {
-            while(!dtable.empty() && dtable_size > limit) {
-                const entry &old = dtable.back();
-                dtable_size -= old.name.size() + old.value.size() + entry_overhead;
-                dtable.pop_back();
+        inline static Expected<std::string, error> decode_string(bytes& in, std::size_t max_len) {
+            if(in.empty()) return Unexpected{error::truncated};
+            bool is_huffman = (in[0] & string_huffman) != 0;
+            // + 7 -> Rounding them up so when max_len is not multiple by 8
+            // Or just use ceil?
+            const size_t max_encoded_size = is_huffman ? max_len / 8 * largest_bits + (max_len % 8 * largest_bits + 7) / 8 : max_len;
+
+            auto result_integer_decode = decode_int(in, 7);
+
+            if(!result_integer_decode)
+                return Unexpected{result_integer_decode.error()};
+            uint32_t len = *result_integer_decode;
+
+            if(len > max_encoded_size)
+                return Unexpected{error::too_large};
+            if(len > in.size())
+                return Unexpected{error::truncated};
+            
+            bytes data = in.first(len);
+            in = in.subspan(len);
+
+            if(is_huffman) {
+                return huffman_decode(data, max_len);
             }
+
+            return std::string(data.begin(), data.end());
         }
-        void insert(entry e) {
-            const size_t entry_len = e.name.size() + e.value.size() + entry_overhead;
-            /*
-                RFC 7541 Section 4.4 says:
-                "It is not an error to attempt to add an entry that is larger than the maximum size;
-                an attempt to add an entry larger than the maximum size causes the table
-                to be emptied of all existing entries and results in an empty table"
-            */
-            if(entry_len > max_capacity) {
-                evict_to(0);
+    };
+
+    /*
+        =================================================================
+        ||                                                             ||
+        ||                      hpack::encoder                         ||
+        ||                                                             ||
+        =================================================================
+    */
+    class encoder {
+        std::optional<std::size_t> pending_min_;
+        hpack_context ctx;
+        /*
+            =================================================================
+            ||                                                             ||
+            ||                      ENTRY POINTS                           ||
+            ||                                                             ||
+            =================================================================
+        
+        */
+
+        inline void encode_field(const header &h_instance, std::vector<std::uint8_t>& out) {
+            const hpack_context::match find_match = ctx.find(h_instance.name, h_instance.value);
+            if(find_match.value_matched && h_instance.index != indexing_policy::never) {
+                (void)primitives::encode_int(out, find_match.index, 7, field_indexed);
                 return;
             }
-            evict_to(max_capacity - entry_len);
-            dtable.push_front(std::move(e));
-            dtable_size += entry_len;
+            std::uint16_t prefix = 4;
+            std::uint8_t flags = field_literal_unindexed;
+            if(h_instance.index == indexing_policy::incremental) {
+                prefix = 6;
+                flags = field_literal_table;
+            } else if(h_instance.index == indexing_policy::never) {
+                flags = field_literal_never_indexed;
+            }
+
+            // Send the index data first on non-zero (represents indexing from static/dynamic table),
+            // so index 0 = "Not on table, decode literals with name and value present"
+            (void)primitives::encode_int(out, find_match.index, prefix, flags);
+
+            if(find_match.index == 0) {
+                (void)primitives::encode_string(out, h_instance.name);
+            }
+            (void)primitives::encode_string(out, h_instance.value);
+            if(h_instance.index == indexing_policy::incremental) {
+                ctx.insert({
+                    .name = h_instance.name,
+                    .value = h_instance.value
+                });
+            }
         }
-        // had_max_capacity can be made by advertising SETTINGS_HEADER_TABLE_SIZE to the server and ACK it
-        // otherwise keep the old limit
-        error update_capacity(std::size_t new_size) {
-            if (new_size > hard_max_capacity) return error::bad_size_update;
-            max_capacity = new_size;
-            evict_to(max_capacity);
+
+        // call at the top of encode() to announce your choosen capacity to peer
+        // set_limit(N) if you need to change the max_capacity
+        inline void write_size_update(std::vector<std::uint8_t>& out) {
+            if (!pending_min_) return;
+            if (*pending_min_ < ctx.max_cap())
+                primitives::encode_int(out, *pending_min_, 5, field_size_update);
+            primitives::encode_int(out, ctx.max_cap(), 5, field_size_update);
+            pending_min_.reset();
+        }
+
+        inline static bool is_valid(const header& h) {
+            if (h.name.empty()) return false;
+
+            for (unsigned char c : h.name)
+                if (c <= 0x20 || c >= 0x7F || (c >= 'A' && c <= 'Z'))
+                    return false;
+
+            return h.value.find_first_of(std::string_view("\0\r\n", 3)) == std::string::npos;
+        }
+
+    public:
+        inline error encode(std::span<const header> headers, std::vector<std::uint8_t>& out) {
+            for (const auto& h : headers) {
+                if (!is_valid(h))
+                    return error::invalid_header;
+            }
+
+            // Idempotent call.
+            write_size_update(out);
+        
+            for (const auto& h : headers)
+                encode_field(h, out);
+        
             return error::ok;
         }
 
+        // REQUIRE ANNOUNCE: YES
+        inline error on_peer_settings(std::size_t peer_limit) {
+            if (auto e = ctx.set_hard_limit(peer_limit); e != error::ok)
+                return e;
+
+            const auto n = std::min(peer_limit, decltype(peer_limit){4096});
+            if (n == ctx.max_cap()) return error::ok;
+
+            pending_min_ = std::min(n, pending_min_.value_or(n));
+            return ctx.update_capacity(n); // evicts
+        }
+    };
+
+    /*
+        =================================================================
+        ||                                                             ||
+        ||                      hpack::decoder                         ||
+        ||                                                             ||
+        =================================================================
+    */
+    class decoder {
+        hpack_context ctx;
+        bool bad = false;
+
         // Representations
-        error decode_indexed(bytes& in, std::vector<header>& out) {
-            auto get_index = decode_int(in, 7);
+        inline error decode_indexed(bytes& in, std::vector<header>& out) {
+            auto get_index = primitives::decode_int(in, 7);
             if(!get_index) return get_index.error();
-            const entry *found = lookup(*get_index);
+            const entry *found = ctx.lookup(*get_index);
             if(!found) return error::bad_index;
             out.push_back({
                 .name = found->name,
@@ -617,27 +694,27 @@ namespace hpack {
             });
             return error::ok;
         }
-        error decode_literal(
+        inline error decode_literal(
             bytes& in, unsigned prefix_bits,
             bool add_to_table, bool never_index, std::vector<header>& out
         ) {
-            auto get_index_expect = decode_int(in, prefix_bits);
+            auto get_index_expect = primitives::decode_int(in, prefix_bits);
             if(!get_index_expect) return get_index_expect.error();
             uint32_t index = *get_index_expect;
 
             entry e_new;
 
             if(index == 0) {
-                auto get_name = decode_string(in, max_name_len);
+                auto get_name = primitives::decode_string(in, max_name_len);
                 if(!get_name) return get_name.error();
                 e_new.name = std::move(*get_name);
             } else {
-                const entry *found = lookup(index);
+                const entry *found = ctx.lookup(index);
                 if(!found) return error::bad_index;
                 e_new.name = found->name;
             }
 
-            auto get_value = decode_string(in, max_value_len);
+            auto get_value = primitives::decode_string(in, max_value_len);
             if(!get_value) return get_value.error();
             e_new.value = std::move(*get_value);
             out.push_back({
@@ -646,13 +723,14 @@ namespace hpack {
                 .never_index = never_index,
             });
             if(add_to_table) {
-                insert(std::move(e_new));
+                ctx.insert(std::move(e_new));
             }
             return error::ok;
         }
         
+    public:
         // Entry point
-        error decode(bytes block, std::vector<header>& out) {
+        inline error decode(bytes block, std::vector<header>& out) {
             if (bad) return error::bad_state;
 
             bool seen_header = false;
@@ -670,8 +748,8 @@ namespace hpack {
                 } else if (first & field_size_update) {
                     if (seen_header) {
                         e = error::bad_size_update;
-                    } else if (auto size = decode_int(block, 5)) {
-                        e = update_capacity(*size);
+                    } else if (auto size = primitives::decode_int(block, 5)) {
+                        e = ctx.update_capacity(*size);
                     } else {
                         e = size.error();
                     }
@@ -689,6 +767,11 @@ namespace hpack {
                 }
             }
             return error::ok;
+        }
+        
+        // Only after server ACK
+        inline error set_hard_limit(size_t nlen) noexcept {
+            return ctx.set_hard_limit(nlen);
         }
     };
 }

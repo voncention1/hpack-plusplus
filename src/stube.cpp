@@ -11,14 +11,14 @@ void check_int(std::uint64_t value, unsigned prefix, std::uint8_t flags,
 {
     bytes out;
     hpack::encoder enc;
-    enc.encode_int(out, value, prefix, flags);
+    hpack::primitives::encode_int(out, value, prefix, flags);
     assert(out == expected);
 }
 
 void check_str(std::string_view value, const bytes &expected) {
     bytes out;
     hpack::encoder enc;
-    enc.encode_string(out, value);
+    hpack::primitives::encode_string(out, value);
     assert(out == expected);
 }
 

@@ -10,7 +10,7 @@ using data = std::vector<std::uint8_t>;
 
 void ok_dint(data d, unsigned prefix, std::uint32_t expected) {
     hpack::bytes in(d);
-    auto r = hpack::decoder::decode_int(in, prefix);
+    auto r = hpack::primitives::decode_int(in, prefix);
     assert(r);
     assert(*r == expected);
     assert(in.empty());  // consumed every byte
@@ -18,26 +18,26 @@ void ok_dint(data d, unsigned prefix, std::uint32_t expected) {
 
 void fails_dint(data d, unsigned prefix, hpack::error expected) {
     hpack::bytes in(d);
-    auto r = hpack::decoder::decode_int(in, prefix);
+    auto r = hpack::primitives::decode_int(in, prefix);
     assert(!r);
     assert(r.error() == expected);
 }
 
 void ok_huff(data d, const std::string& expected) {
-    auto r = hpack::decoder::huffman_decode(d, expected.size());  // exact limit
+    auto r = hpack::primitives::huffman_decode(d, expected.size());  // exact limit
     assert(r);
     assert(*r == expected);
 }
 
 void fails_huff(data d, hpack::error expected, std::size_t max_len = 100) {
-    auto r = hpack::decoder::huffman_decode(d, max_len);
+    auto r = hpack::primitives::huffman_decode(d, max_len);
     assert(!r);
     assert(r.error() == expected);
 }
 
 void ok_str(data d, const std::string& expected, std::size_t left = 0) {
     hpack::bytes in(d);
-    auto r = hpack::decoder::decode_string(in, 100);
+    auto r = hpack::primitives::decode_string(in, 100);
     assert(r);
     assert(*r == expected);
     assert(in.size() == left);
@@ -45,7 +45,7 @@ void ok_str(data d, const std::string& expected, std::size_t left = 0) {
 
 void fails_str(data d, hpack::error expected, std::size_t max_len = 100) {
     hpack::bytes in(d);
-    auto r = hpack::decoder::decode_string(in, max_len);
+    auto r = hpack::primitives::decode_string(in, max_len);
     assert(!r);
     assert(r.error() == expected);
 }
@@ -58,25 +58,73 @@ data hex(const std::string& s) {
     return d;
 }
 
+// Reads the dynamic table through the public API.
+// Takes a copy, so the real decoder is never touched.
+std::vector<hpack::header> read_table(hpack::decoder probe) {
+    std::vector<hpack::header> table;
+    for (unsigned index = 62;; ++index) {   // 1..61 is the static table
+        assert(index < 255);                // limit of the encoding below
+        char buf[5];
+        if (index < 127)
+            std::snprintf(buf, sizeof buf, "%02x", 0x80u | index);
+        else
+            std::snprintf(buf, sizeof buf, "ff%02x", index - 127);
+
+        const data block = hex(buf);
+        const auto e = probe.decode(block, table);
+        if (e == hpack::error::bad_index)
+            return table;                   // walked off the end
+        assert(e == hpack::error::ok);
+    }
+}
+
+std::size_t table_size(const std::vector<hpack::header>& table) {
+    std::size_t n = 0;
+    for (const auto& h : table)
+        n += h.name.size() + h.value.size() + 32;
+    return n;
+}
+
+
+std::string size_update(std::size_t n) {
+    char buf[3];
+    const auto put = [&](std::size_t byte) {
+        std::snprintf(buf, sizeof buf, "%02x", static_cast<unsigned>(byte));
+        return std::string(buf);
+    };
+    if (n < 31) return put(0x20 | n);
+    std::string s = put(0x3f);
+    for (n -= 31; n >= 128; n /= 128)
+        s += put(0x80 | (n % 128));
+    return s + put(n);
+}
+
 void run(std::size_t capacity, const std::vector<std::string>& blocks,
          const std::vector<std::size_t>& sizes) {
     hpack::decoder dec;
-    dec.max_capacity = capacity;
+    const auto limit = dec.set_hard_limit(capacity);
+    assert(limit == hpack::error::ok);
+
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         std::vector<hpack::header> out;
-        const data block = hex(blocks[i]);
+        // The RFC examples assume the capacity is already in effect,
+        // so signal it at the start of the first block.
+        const data block = hex((i == 0 ? size_update(capacity) : "") + blocks[i]);
         const auto e = dec.decode(block, out);
         assert(e == hpack::error::ok);
-        if (dec.dtable_size != sizes[i]) {
+
+        const auto table = read_table(dec);
+        const auto size = table_size(table);
+        if (size != sizes[i]) {
             std::printf("capacity %zu, block %zu: got %zu, expected %zu\n",
-                        capacity, i + 1,
-                        static_cast<std::size_t>(dec.dtable_size), sizes[i]);
+                        capacity, i + 1, size, sizes[i]);
             for (const auto& h : out)
                 std::printf("  header %s: %s\n", h.name.c_str(), h.value.c_str());
-            for (const auto& t : dec.dtable)
+            for (const auto& t : table)
                 std::printf("  table  %s: %s\n", t.name.c_str(), t.value.c_str());
         }
-        assert(dec.dtable_size == sizes[i]);
+        assert(size == sizes[i]);
+
         for (const auto& h : out)
             std::printf("%s: %s\n", h.name.c_str(), h.value.c_str());
         std::puts("");
@@ -169,7 +217,7 @@ int main() {
         std::vector<hpack::header> out;
         const auto e = dec.decode(blocks[i], out);
         assert(e == hpack::error::ok);
-        assert(dec.dtable_size == sizes[i]);
+        assert(table_size(read_table(dec)) == sizes[i]);
         for (const auto& h : out)
             std::printf("%s: %s\n", h.name.c_str(), h.value.c_str());
         std::puts("");
